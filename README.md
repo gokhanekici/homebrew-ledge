@@ -20,14 +20,50 @@ same feed the app asks, so it always names the version the site publishes.
 
 Ledge needs macOS 13 or later, and the current build is Apple silicon only.
 
-## Publishing a new version
+## How a release arrives here
 
-This repository is a tap, not a formula collection, so Homebrew does not build
-anything here: a release is a new `version` and `sha256` in
-`Casks/ledge.rb`, pushed to `main`. `tools/release.sh` in the app repository
-prints the checksum at the end of a release; paste it in.
+Nobody edits this repository for a release. `Casks/ledge.rb` holds one version
+and one checksum, and both are decided by the release that already exists in
+`gokhanekici/ledge`, so `.github/workflows/bump.yml` reads it:
+
+1. ask GitHub for the newest release of the app,
+2. compare it with the `version` in the cask,
+3. download the asset named `Ledge-<version>.dmg`,
+4. refuse to continue unless the app inside the image declares that same version
+   and Gatekeeper accepts it,
+5. stamp `version` and `sha256`, commit, push.
+
+It runs daily at 05:17 UTC and can be started by hand:
 
 ```bash
-brew audit --cask --new gokhanekici/ledge/ledge
+gh workflow run bump --repo gokhanekici/homebrew-ledge
+```
+
+A release can also ping it, which is what `repository_dispatch: [ledge-release]`
+is for. That needs a token in the app repository — a fine-grained PAT with
+`contents: write` on this repository, stored as the secret `TAP_TOKEN` there:
+
+```yaml
+- name: Tell the tap
+  env:
+    TOKEN: ${{ secrets.TAP_TOKEN }}
+  run: |
+    curl -fsS -X POST \
+      -H "Authorization: Bearer $TOKEN" \
+      -H "Accept: application/vnd.github+json" \
+      https://api.github.com/repos/gokhanekici/homebrew-ledge/dispatches \
+      -d '{"event_type":"ledge-release"}'
+```
+
+Without it, the daily run is the whole mechanism: a release is in the tap within
+a day, and `workflow_dispatch` closes the gap when someone wants it now.
+
+## Doing it by hand
+
+`tools/release.sh` in the app repository prints the checksum at the end of a
+release; paste it in if a workflow run has to be skipped.
+
+```bash
+brew audit --cask gokhanekici/ledge/ledge
 brew style --cask gokhanekici/ledge/ledge
 ```

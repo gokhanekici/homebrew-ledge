@@ -1,0 +1,146 @@
+name: Bump the cask
+
+# A tap holds one version and one checksum, and both are already decided by the
+# release that exists in the app repository. So this workflow publishes nothing:
+# it notices. It runs once a day, can be started by hand, and can be pinged by
+# the release job through a repository_dispatch (type: ledge-release).
+#
+# It refuses to stamp a version it cannot see: the asset must exist, the app
+# inside the disk image must declare the same version as the tag, and Gatekeeper
+# must accept it. A cask that installs a broken download is worse than a cask
+# one release behind.
+
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+  repository_dispatch:
+    types: [ledge-release]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: bump
+  cancel-in-progress: false
+
+jobs:
+  bump:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read the newest release and the cask
+        id: read
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="$(gh api repos/gokhanekici/ledge/releases/latest --jq .tag_name)"
+          [ -n "$tag" ] && [ "$tag" != "null" ] || { echo "no release to read"; exit 1; }
+          version="${tag#v}"
+          current="$(sed -n 's/^  version "\(.*\)"$/\1/p' Casks/ledge.rb)"
+          [ -n "$current" ] || { echo "Casks/ledge.rb has no version line"; exit 1; }
+
+          newer="no"
+          if [ "$current" != "$version" ] &&
+             [ "$(printf '%s\n%s\n' "$current" "$version" | sort -V | tail -1)" = "$version" ]; then
+            newer="yes"
+          fi
+          echo "cask $current, newest release $version, bump: $newer"
+          {
+            echo "version=$version"
+            echo "current=$current"
+            echo "newer=$newer"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Download the disk image
+        if: steps.read.outputs.newer == 'yes'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release download "v${{ steps.read.outputs.version }}" \
+            --repo gokhanekici/ledge \
+            --pattern "Ledge-${{ steps.read.outputs.version }}.dmg" \
+            --dir "$RUNNER_TEMP"
+
+      - name: Check what the image says, then stamp the cask
+        if: steps.read.outputs.newer == 'yes'
+        env:
+          VERSION: ${{ steps.read.outputs.version }}
+        run: |
+          set -euo pipefail
+          image="$RUNNER_TEMP/Ledge-$VERSION.dmg"
+          mount="$RUNNER_TEMP/mount"
+          mkdir -p "$mount"
+          hdiutil attach "$image" -nobrowse -readonly -mountpoint "$mount" >/dev/null
+          trap 'hdiutil detach "$mount" -quiet || true' EXIT
+
+          # The asset name and the tag are two places the version lives; the
+          # Info.plist inside the image is the one the app itself trusts.
+          inside="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' \
+            "$mount/Ledge.app/Contents/Info.plist")"
+          if [ "$inside" != "$VERSION" ]; then
+            echo "::error::the asset named $VERSION contains $inside"
+            exit 1
+          fi
+          if ! spctl -a "$mount/Ledge.app" >/dev/null 2>&1; then
+            echo "::error::Gatekeeper does not accept the app in this image"
+            exit 1
+          fi
+
+          sum="$(shasum -a 256 "$image" | cut -d' ' -f1)"
+          echo "sha256 $sum"
+
+          # Patching with a matcher rather than a line number: if the file ever
+          # grows a second version-like line, this fails loudly instead of
+          # rewriting the wrong one.
+          python3 - "$VERSION" "$sum" <<'PY'
+          import pathlib, re, sys
+
+          version, digest = sys.argv[1], sys.argv[2]
+          path = pathlib.Path("Casks/ledge.rb")
+          text = path.read_text()
+          text, stamped = re.subn(r'^  version ".*"$', f'  version "{version}"', text, count=1, flags=re.M)
+          text, summed = re.subn(r'^  sha256 ".*"$', f'  sha256 "{digest}"', text, count=1, flags=re.M)
+          if stamped != 1 or summed != 1:
+              sys.exit("could not find the version and sha256 lines to replace")
+          path.write_text(text)
+          PY
+
+          ruby -c Casks/ledge.rb
+          git diff --stat
+
+      - name: Audit, if Homebrew has an opinion
+        if: steps.read.outputs.newer == 'yes'
+        run: |
+          # Informational: Homebrew's own rules change between versions, and a
+          # style complaint should not keep a good checksum out of the tap. The
+          # blocking checks are the ones above.
+          brew tap gokhanekici/ledge "$PWD" >/dev/null 2>&1 || true
+          brew audit --cask gokhanekici/ledge/ledge || true
+          brew style --cask gokhanekici/ledge/ledge || true
+
+      - name: Commit
+        if: steps.read.outputs.newer == 'yes'
+        env:
+          VERSION: ${{ steps.read.outputs.version }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "ledge $VERSION"
+          git push
+
+      - name: Say what happened
+        env:
+          VERSION: ${{ steps.read.outputs.version }}
+          CURRENT: ${{ steps.read.outputs.current }}
+          NEWER: ${{ steps.read.outputs.newer }}
+        run: |
+          if [ "$NEWER" = "yes" ]; then
+            echo "stamped $VERSION (was $CURRENT)"
+          else
+            echo "already at $CURRENT, nothing to do"
+          fi
